@@ -26,7 +26,8 @@ int dl_iterate_phdr(void *callback, void *data) { return 0; }
 /* No auxiliary-vector CPU features are exposed. */
 unsigned long getauxval(unsigned long type) { return 0; }
 
-/* Use newlib's memalign. */
+/* Use newlib's memalign. Weak so the host/CLR can provide its own. */
+__attribute__((weak))
 int posix_memalign(void **memptr, size_t alignment, size_t size) {
     void *p = memalign(alignment, size);
     if (!p) return ENOMEM;
@@ -34,10 +35,11 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
     return 0;
 }
 
-/* Linux memory mapping is unsupported. */
+/* Linux memory mapping is unsupported. Weak so the host/CLR can provide munmap. */
 void *mmap64(void *addr, size_t len, int prot, int flags, int fd, long long off) {
     return (void *)-1; /* MAP_FAILED */
 }
+__attribute__((weak))
 int munmap(void *addr, size_t len) { return -1; }
 
 /* Linux syscalls are unsupported. */
