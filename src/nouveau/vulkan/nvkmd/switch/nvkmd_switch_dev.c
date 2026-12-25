@@ -5,6 +5,7 @@
 
 #include "nvkmd_switch.h"
 
+#include "util/log.h"
 #include "util/stack_array.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
@@ -190,6 +191,26 @@ nvkmd_switch_horizon_log(void *data,
                          const char *message)
 {
    struct vk_object_base *log_obj = data;
+
+   /* vk_log*() is compiled out of release builds (MESA_DEBUG=0) unless the
+    * client enables debug logging or installs a debug messenger, so driver
+    * failures would otherwise be invisible.  Mirror warnings and errors to
+    * the unconditional logger, which writes to stderr and flushes per
+    * message, so the native step and native Result survive the hard crash a
+    * failed allocation can lead to.  This runs before the device-object
+    * check because a missing object must not swallow the reason.
+    */
+   switch (level) {
+   case NOUVEAU_HORIZON_LOG_WARNING:
+      mesa_logw("nvkmd-switch: %s", message);
+      break;
+   case NOUVEAU_HORIZON_LOG_ERROR:
+      mesa_loge("nvkmd-switch: %s", message);
+      break;
+   default:
+      break;
+   }
+
    if (log_obj == NULL)
       return;
 
@@ -690,8 +711,10 @@ nvkmd_switch_dev_get_gpu_timestamp(struct nvkmd_dev *_dev,
 {
    uint64_t gpu_timestamp;
    Result rc = nvGpuGetTimestamp(&gpu_timestamp);
-   if (R_FAILED(rc))
+   if (R_FAILED(rc)) {
+      mesa_loge("nvkmd-switch: nvGpuGetTimestamp failed: 0x%x", R_VALUE(rc));
       return VK_ERROR_DEVICE_LOST;
+   }
 
    *timestamp = gpu_timestamp;
    return VK_SUCCESS;

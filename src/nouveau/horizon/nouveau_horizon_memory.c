@@ -546,6 +546,13 @@ nouveau_horizon_memory_create(
       size_B = nouveau_horizon_align_u64(create_info->size_B, bind_align_B);
       if (size_B == 0 || size_B > UINT32_MAX || align_B > UINT32_MAX) {
          nouveau_horizon_memory_record_create_failure(device);
+         nouveau_horizon_log(
+            device, NOUVEAU_HORIZON_LOG_ERROR,
+            "allocation unsupported: size=0x%llx (requested 0x%llx) "
+            "align=0x%llx exceeds the 32-bit NvMap limit",
+            (unsigned long long)size_B,
+            (unsigned long long)create_info->size_B,
+            (unsigned long long)align_B);
          return NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY;
       }
    }
@@ -604,6 +611,11 @@ nouveau_horizon_memory_create(
                continue;
             }
             nouveau_horizon_memory_record_create_failure(device);
+            nouveau_horizon_log(device, NOUVEAU_HORIZON_LOG_ERROR,
+                                "host backing memalign(size=0x%llx, "
+                                "align=0x%llx) failed after cache trim",
+                                (unsigned long long)size_B,
+                                (unsigned long long)align_B);
             FREE(identity);
             return NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY;
          }
