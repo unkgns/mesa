@@ -373,6 +373,24 @@ nouveau_horizon_runtime_shutdown(void (*step)(const char *what))
    list_for_each_entry_safe(struct nouveau_horizon_device, device,
                             &nouveau_horizon_runtime.devices, runtime_link) {
       nouveau_horizon_device_bo_cache_close_maps(device);
+      /* Also close every live device allocation (including private and
+       * chunked GPU-only identities that are never inserted into
+       * memory_identities) so no pages remain CPU-uncached on exit.
+       */
+      list_for_each_entry(struct nouveau_horizon_memory, memory,
+                          &device->memories, device_link) {
+         struct nouveau_horizon_memory_identity *identity = memory->identity;
+         if (identity == NULL)
+            continue;
+         if (identity->chunk_count > 0 && identity->chunks != NULL) {
+            for (uint32_t i = 0; i < identity->chunk_count; i++) {
+               if (identity->chunks[i] != NULL)
+                  nvMapClose(&identity->chunks[i]->map);
+            }
+         } else {
+            nvMapClose(&identity->map);
+         }
+      }
    }
    list_inithead(&nouveau_horizon_runtime.devices);
    if (step != NULL)

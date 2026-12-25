@@ -16,10 +16,16 @@
 #include <string.h>
 
 /* Defined with the backing-store cache below; the identity release path
- * needs it first. */
+ * needs them first. */
 static bool
 nouveau_horizon_bo_cache_put(struct nouveau_horizon_device *device,
                              struct nouveau_horizon_memory_identity *identity);
+static void
+nouveau_horizon_chunk_free(struct nouveau_horizon_chunk *chunk);
+static bool
+nouveau_horizon_chunk_cache_put(struct nouveau_horizon_device *device,
+                                struct nouveau_horizon_chunk **chunks,
+                                uint32_t count);
 
 #define NOUVEAU_HORIZON_MEMORY_IDENTITY_FLAGS                              \
    NOUVEAU_HORIZON_MEMORY_GPU_CACHED
@@ -44,7 +50,8 @@ nouveau_horizon_memory_record_create_call(
       simple_mtx_lock(&device->bo_cache_mutex);
       const uint64_t hits = device->bo_cache_hits;
       const uint64_t misses = device->bo_cache_misses;
-      const uint64_t held_B = device->bo_cache_held_B;
+      const uint64_t held_B =
+         device->bo_cache_held_B + device->chunk_cache_held_B;
       simple_mtx_unlock(&device->bo_cache_mutex);
       nouveau_horizon_log(device, NOUVEAU_HORIZON_LOG_INFO,
                           "memory: %llu creates, bo-cache %llu hits / "
@@ -94,7 +101,8 @@ nouveau_horizon_memory_flags_valid(uint32_t flags)
       NOUVEAU_HORIZON_MEMORY_CPU_CACHED |
       NOUVEAU_HORIZON_MEMORY_GPU_CACHED |
       NOUVEAU_HORIZON_MEMORY_ZERO |
-      NOUVEAU_HORIZON_MEMORY_NO_ZERO;
+      NOUVEAU_HORIZON_MEMORY_NO_ZERO |
+      NOUVEAU_HORIZON_MEMORY_EXPORTABLE;
    return (flags & ~valid) == 0 &&
           (!(flags & NOUVEAU_HORIZON_MEMORY_CPU_CACHED) ||
            (flags & NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE));
@@ -250,8 +258,20 @@ nouveau_horizon_memory_identity_put(
    }
    simple_mtx_unlock(&runtime->memory_identity_mutex);
 
-   if (!recyclable ||
-       !nouveau_horizon_bo_cache_put(identity->accounting_device, identity)) {
+   if (identity->chunk_count > 0) {
+      if (!recyclable ||
+          !nouveau_horizon_chunk_cache_put(identity->accounting_device,
+                                           identity->chunks,
+                                           identity->chunk_count)) {
+         for (uint32_t i = 0; i < identity->chunk_count; i++)
+            nouveau_horizon_chunk_free(identity->chunks[i]);
+      }
+      FREE(identity->chunks);
+      identity->chunks = NULL;
+      identity->chunk_count = 0;
+   } else if (!recyclable ||
+              !nouveau_horizon_bo_cache_put(identity->accounting_device,
+                                            identity)) {
       nvMapClose(&identity->map);
       if (!identity->imported)
          free(identity->cpu_addr);
@@ -259,7 +279,7 @@ nouveau_horizon_memory_identity_put(
 
    if (identity->accounting_device != NULL) {
       struct nouveau_horizon_device *device = identity->accounting_device;
-      nouveau_horizon_device_account_free(device, identity->size_B);
+      nouveau_horizon_device_account_free(device, identity->backed_size_B);
       nouveau_horizon_device_put(device);
    }
 
@@ -403,6 +423,61 @@ nouveau_horizon_bo_cache_put(struct nouveau_horizon_device *device,
    return true;
 }
 
+static void
+nouveau_horizon_chunk_free(struct nouveau_horizon_chunk *chunk)
+{
+   if (chunk == NULL)
+      return;
+   nvMapClose(&chunk->map);
+   free(chunk->cpu_addr);
+   FREE(chunk);
+}
+
+static void
+nouveau_horizon_chunk_free_list(struct list_head *evicted)
+{
+   list_for_each_entry_safe(struct nouveau_horizon_chunk, chunk,
+                            evicted, link)
+      nouveau_horizon_chunk_free(chunk);
+}
+
+static bool
+nouveau_horizon_chunk_cache_put(struct nouveau_horizon_device *device,
+                                struct nouveau_horizon_chunk **chunks,
+                                uint32_t count)
+{
+   if (device == NULL || device->chunk_cache_cap_B == 0 || count == 0)
+      return false;
+
+   struct list_head evicted;
+   list_inithead(&evicted);
+
+   simple_mtx_lock(&device->bo_cache_mutex);
+   for (uint32_t i = 0; i < count; i++) {
+      struct nouveau_horizon_chunk *chunk = chunks[i];
+      if (chunk == NULL)
+         continue;
+      list_add(&chunk->link, &device->chunk_cache);
+      device->chunk_cache_held_B += NOUVEAU_HORIZON_CHUNK_SIZE_B;
+      device->chunk_cache_count++;
+   }
+   while (device->chunk_cache_count > 0 &&
+          device->chunk_cache_held_B > device->chunk_cache_cap_B) {
+      struct nouveau_horizon_chunk *chunk =
+         list_last_entry(&device->chunk_cache,
+                         struct nouveau_horizon_chunk, link);
+      list_del(&chunk->link);
+      device->chunk_cache_held_B -= NOUVEAU_HORIZON_CHUNK_SIZE_B;
+      device->chunk_cache_count--;
+      device->bo_cache_evictions++;
+      list_addtail(&chunk->link, &evicted);
+   }
+   simple_mtx_unlock(&device->bo_cache_mutex);
+
+   nouveau_horizon_chunk_free_list(&evicted);
+   return true;
+}
+
 void
 nouveau_horizon_device_bo_cache_init(struct nouveau_horizon_device *device)
 {
@@ -410,18 +485,27 @@ nouveau_horizon_device_bo_cache_init(struct nouveau_horizon_device *device)
    for (unsigned i = 0; i < NOUVEAU_HORIZON_BO_CACHE_BUCKETS; i++)
       list_inithead(&device->bo_cache_buckets[i]);
    list_inithead(&device->bo_cache_lru);
+   list_inithead(&device->chunk_cache);
 
    const int64_t cap_MB =
       debug_get_num_option("NOUVEAU_HORIZON_BO_CACHE_MB",
                            NOUVEAU_HORIZON_BO_CACHE_DEFAULT_MB);
-   device->bo_cache_cap_B = cap_MB > 0 ? (uint64_t)cap_MB << 20 : 0;
+   const uint64_t total_cap_B = cap_MB > 0 ? (uint64_t)cap_MB << 20 : 0;
+   /* Split the idle cache budget evenly between contiguous BOs (staging /
+    * small allocations) and 2 MiB GPU-only chunks so neither starves the
+    * other, while trim() still drains both to zero on pressure.
+    */
+   device->bo_cache_cap_B = total_cap_B / 2;
+   device->chunk_cache_cap_B = total_cap_B - device->bo_cache_cap_B;
 }
 
 void
 nouveau_horizon_device_bo_cache_trim(struct nouveau_horizon_device *device)
 {
-   struct list_head evicted;
-   list_inithead(&evicted);
+   struct list_head evicted_bos;
+   struct list_head evicted_chunks;
+   list_inithead(&evicted_bos);
+   list_inithead(&evicted_chunks);
 
    simple_mtx_lock(&device->bo_cache_mutex);
    list_for_each_entry_safe(struct nouveau_horizon_bo_cache_entry, entry,
@@ -429,13 +513,23 @@ nouveau_horizon_device_bo_cache_trim(struct nouveau_horizon_device *device)
       list_del(&entry->bucket_link);
       list_del(&entry->lru_link);
       device->bo_cache_evictions++;
-      list_addtail(&entry->lru_link, &evicted);
+      list_addtail(&entry->lru_link, &evicted_bos);
    }
    device->bo_cache_held_B = 0;
    device->bo_cache_entry_count = 0;
+
+   list_for_each_entry_safe(struct nouveau_horizon_chunk, chunk,
+                            &device->chunk_cache, link) {
+      list_del(&chunk->link);
+      device->bo_cache_evictions++;
+      list_addtail(&chunk->link, &evicted_chunks);
+   }
+   device->chunk_cache_held_B = 0;
+   device->chunk_cache_count = 0;
    simple_mtx_unlock(&device->bo_cache_mutex);
 
-   nouveau_horizon_bo_cache_free_list(&evicted);
+   nouveau_horizon_bo_cache_free_list(&evicted_bos);
+   nouveau_horizon_chunk_free_list(&evicted_chunks);
 }
 
 void
@@ -445,6 +539,9 @@ nouveau_horizon_device_bo_cache_close_maps(
    list_for_each_entry(struct nouveau_horizon_bo_cache_entry, entry,
                        &device->bo_cache_lru, lru_link)
       nvMapClose(&entry->map);
+   list_for_each_entry(struct nouveau_horizon_chunk, chunk,
+                       &device->chunk_cache, link)
+      nvMapClose(&chunk->map);
 }
 
 void
@@ -502,6 +599,83 @@ nouveau_horizon_memory_nvmap_create(NvMap *map, void *addr, uint32_t size,
          nvMapClose(map);
    }
    return rc;
+}
+
+/* Take a 2 MiB GPU-only chunk from the chunk cache or allocate and register
+ * a fresh CPU-uncached NvMap chunk.  Fresh chunks are zeroed while still
+ * CPU-cached before nvMapCreate flushes D-cache and switches them uncached.
+ */
+static struct nouveau_horizon_chunk *
+nouveau_horizon_chunk_take(struct nouveau_horizon_device *device)
+{
+   struct nouveau_horizon_chunk *chunk = NULL;
+
+   simple_mtx_lock(&device->bo_cache_mutex);
+   if (!list_is_empty(&device->chunk_cache)) {
+      chunk = list_first_entry(&device->chunk_cache,
+                               struct nouveau_horizon_chunk, link);
+      list_delinit(&chunk->link);
+      device->chunk_cache_held_B -= NOUVEAU_HORIZON_CHUNK_SIZE_B;
+      device->chunk_cache_count--;
+      device->bo_cache_hits++;
+   } else {
+      device->bo_cache_misses++;
+   }
+   simple_mtx_unlock(&device->bo_cache_mutex);
+
+   if (chunk != NULL)
+      return chunk;
+
+   chunk = CALLOC_STRUCT(nouveau_horizon_chunk);
+   if (chunk == NULL)
+      return NULL;
+   list_inithead(&chunk->link);
+
+   const uint32_t chunk_align_B = nouveau_horizon_device_bind_align(device);
+   for (unsigned attempt = 0;; attempt++) {
+      chunk->cpu_addr = memalign((size_t)chunk_align_B,
+                                 (size_t)NOUVEAU_HORIZON_CHUNK_SIZE_B);
+      if (chunk->cpu_addr == NULL) {
+         if (attempt == 0) {
+            nouveau_horizon_device_bo_cache_trim(device);
+            continue;
+         }
+         nouveau_horizon_log(device, NOUVEAU_HORIZON_LOG_ERROR,
+                             "chunk memalign(size=0x%llx, align=0x%x) failed "
+                             "after cache trim",
+                             (unsigned long long)NOUVEAU_HORIZON_CHUNK_SIZE_B,
+                             chunk_align_B);
+         FREE(chunk);
+         return NULL;
+      }
+
+      /* Zero while still CPU-cached (~0.13 ms per 2 MiB); nvMapCreate below
+       * flushes D-cache and marks the pages CPU-uncached.
+       */
+      memset(chunk->cpu_addr, 0, (size_t)NOUVEAU_HORIZON_CHUNK_SIZE_B);
+
+      Result rc = nouveau_horizon_memory_nvmap_create(
+         &chunk->map, chunk->cpu_addr,
+         (uint32_t)NOUVEAU_HORIZON_CHUNK_SIZE_B, chunk_align_B,
+         NvKind_Pitch, false);
+      if (R_SUCCEEDED(rc))
+         return chunk;
+
+      free(chunk->cpu_addr);
+      chunk->cpu_addr = NULL;
+      if (attempt == 0) {
+         nouveau_horizon_device_bo_cache_trim(device);
+         continue;
+      }
+
+      nouveau_horizon_log(device, NOUVEAU_HORIZON_LOG_ERROR,
+                          "chunk nvMapCreate(size=0x%llx, align=0x%x) failed: "
+                          "0x%x",
+                          (unsigned long long)NOUVEAU_HORIZON_CHUNK_SIZE_B,
+                          chunk_align_B, R_VALUE(rc));
+      FREE(chunk);
+      return NULL;
+   }
 }
 
 enum nouveau_horizon_status
@@ -567,6 +741,76 @@ nouveau_horizon_memory_create(
 
    const bool cpu_cacheable =
       (create_info->flags & NOUVEAU_HORIZON_MEMORY_CPU_CACHED) != 0;
+   const bool exportable =
+      (create_info->flags & NOUVEAU_HORIZON_MEMORY_EXPORTABLE) != 0;
+   const bool use_chunks =
+      !is_host_import &&
+      !(create_info->flags & NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE) &&
+      !exportable &&
+      create_info->backing_kind == NvKind_Pitch &&
+      size_B >= NOUVEAU_HORIZON_CHUNK_SIZE_B;
+
+   if (use_chunks) {
+      const uint64_t backed_size_B =
+         nouveau_horizon_align_u64(size_B, NOUVEAU_HORIZON_CHUNK_SIZE_B);
+      const uint32_t chunk_count =
+         (uint32_t)(backed_size_B / NOUVEAU_HORIZON_CHUNK_SIZE_B);
+      struct nouveau_horizon_chunk **chunks =
+         CALLOC(chunk_count, sizeof(*chunks));
+      if (chunks == NULL) {
+         nouveau_horizon_memory_record_create_failure(device);
+         FREE(identity);
+         return NOUVEAU_HORIZON_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
+      for (uint32_t i = 0; i < chunk_count; i++) {
+         chunks[i] = nouveau_horizon_chunk_take(device);
+         if (chunks[i] == NULL) {
+            if (i > 0 &&
+                !nouveau_horizon_chunk_cache_put(device, chunks, i)) {
+               for (uint32_t j = 0; j < i; j++)
+                  nouveau_horizon_chunk_free(chunks[j]);
+            }
+            FREE(chunks);
+            nouveau_horizon_memory_record_create_failure(device);
+            FREE(identity);
+            return NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY;
+         }
+      }
+
+      identity->runtime = device->runtime;
+      identity->refcnt = 1;
+      identity->size_B = size_B;
+      identity->backed_size_B = backed_size_B;
+      identity->align_B = (uint32_t)align_B;
+      identity->flags =
+         create_info->flags & NOUVEAU_HORIZON_MEMORY_IDENTITY_FLAGS;
+      identity->backing_kind = create_info->backing_kind;
+      identity->layout = create_info->layout;
+      identity->cpu_cacheable = false;
+      identity->imported = false;
+      identity->nvmap_id = 0;
+      identity->chunk_count = chunk_count;
+      identity->chunks = chunks;
+      identity->accounting_device = nouveau_horizon_device_ref(device);
+
+      nouveau_horizon_device_account_alloc(device, backed_size_B);
+      struct nouveau_horizon_memory *memory =
+         nouveau_horizon_memory_wrapper_create(device, identity,
+                                                create_info->flags, false);
+      if (memory == NULL) {
+         nouveau_horizon_memory_record_create_failure(device);
+         nouveau_horizon_memory_identity_put(identity);
+         return NOUVEAU_HORIZON_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
+      simple_mtx_lock(&device->memory_mutex);
+      nouveau_horizon_memory_register_locked(device, memory);
+      simple_mtx_unlock(&device->memory_mutex);
+
+      *memory_out = memory;
+      return NOUVEAU_HORIZON_SUCCESS;
+   }
 
    struct nouveau_horizon_bo_cache_entry *recycled = is_host_import ?
       NULL :
@@ -672,7 +916,8 @@ nouveau_horizon_memory_create(
        */
       if (cpu_cacheable)
          armDCacheClean(identity->cpu_addr, (size_t)size_B);
-   } else if (!(create_info->flags & NOUVEAU_HORIZON_MEMORY_NO_ZERO)) {
+   } else if (!(create_info->flags & NOUVEAU_HORIZON_MEMORY_NO_ZERO) ||
+              exportable) {
       memset(identity->cpu_addr, 0, (size_t)size_B);
       if (cpu_cacheable)
          armDCacheClean(identity->cpu_addr, (size_t)size_B);
@@ -681,6 +926,7 @@ nouveau_horizon_memory_create(
    identity->runtime = device->runtime;
    identity->refcnt = 1;
    identity->size_B = size_B;
+   identity->backed_size_B = size_B;
    identity->align_B = (uint32_t)align_B;
    identity->flags =
       create_info->flags & NOUVEAU_HORIZON_MEMORY_IDENTITY_FLAGS;
@@ -1068,7 +1314,11 @@ uint32_t
 nouveau_horizon_memory_get_nvmap_handle(
    struct nouveau_horizon_memory *memory)
 {
-   return memory != NULL ? nvMapGetHandle(&memory->identity->map) : 0;
+   if (memory == NULL)
+      return 0;
+   if (memory->identity->chunk_count > 0)
+      return nvMapGetHandle(&memory->identity->chunks[0]->map);
+   return nvMapGetHandle(&memory->identity->map);
 }
 
 uint32_t
@@ -1085,6 +1335,14 @@ nouveau_horizon_memory_export_nvmap_id(
       return 0;
 
    struct nouveau_horizon_memory_identity *identity = memory->identity;
+   if (identity->chunk_count > 0) {
+      nouveau_horizon_log(
+         memory->device, NOUVEAU_HORIZON_LOG_ERROR,
+         "cannot export chunked GPU-only memory (size=0x%llx, chunks=%u) "
+         "as a single NvMap ID",
+         (unsigned long long)identity->size_B, identity->chunk_count);
+      return 0;
+   }
    struct nouveau_horizon_runtime *runtime = identity->runtime;
    struct nouveau_horizon_memory_identity *duplicate = NULL;
    bool registered = true;
@@ -1119,10 +1377,10 @@ nouveau_horizon_memory_export_nvmap_id(
 }
 
 enum nouveau_horizon_status
-nouveau_horizon_memory_acquire_mapping(
-   struct nouveau_horizon_memory *memory, uint8_t pte_kind)
+nouveau_horizon_memory_acquire_mapping_n(
+   struct nouveau_horizon_memory *memory, uint8_t pte_kind, uint32_t count)
 {
-   if (memory == NULL)
+   if (memory == NULL || count == 0)
       return NOUVEAU_HORIZON_ERROR_INVALID_ARGUMENT;
 
    struct nouveau_horizon_memory_identity *identity = memory->identity;
@@ -1132,26 +1390,40 @@ nouveau_horizon_memory_acquire_mapping(
       simple_mtx_unlock(&runtime->memory_identity_mutex);
       return NOUVEAU_HORIZON_ERROR_INVALID_ARGUMENT;
    }
-   identity->mapping_count++;
+   identity->mapping_count += count;
    simple_mtx_unlock(&runtime->memory_identity_mutex);
    return NOUVEAU_HORIZON_SUCCESS;
+}
+
+enum nouveau_horizon_status
+nouveau_horizon_memory_acquire_mapping(
+   struct nouveau_horizon_memory *memory, uint8_t pte_kind)
+{
+   return nouveau_horizon_memory_acquire_mapping_n(memory, pte_kind, 1);
+}
+
+void
+nouveau_horizon_memory_release_mapping_n(
+   struct nouveau_horizon_memory *memory, uint8_t pte_kind, uint32_t count)
+{
+   if (memory == NULL || count == 0)
+      return;
+
+   struct nouveau_horizon_memory_identity *identity = memory->identity;
+   struct nouveau_horizon_runtime *runtime = identity->runtime;
+   simple_mtx_lock(&runtime->memory_identity_mutex);
+   assert(identity->mapping_count >= count);
+   if (identity->layout.valid)
+      assert(identity->layout.pte_kind == pte_kind);
+   identity->mapping_count -= count;
+   simple_mtx_unlock(&runtime->memory_identity_mutex);
 }
 
 void
 nouveau_horizon_memory_release_mapping(
    struct nouveau_horizon_memory *memory, uint8_t pte_kind)
 {
-   if (memory == NULL)
-      return;
-
-   struct nouveau_horizon_memory_identity *identity = memory->identity;
-   struct nouveau_horizon_runtime *runtime = identity->runtime;
-   simple_mtx_lock(&runtime->memory_identity_mutex);
-   assert(identity->mapping_count > 0);
-   if (identity->layout.valid)
-      assert(identity->layout.pte_kind == pte_kind);
-   identity->mapping_count--;
-   simple_mtx_unlock(&runtime->memory_identity_mutex);
+   nouveau_horizon_memory_release_mapping_n(memory, pte_kind, 1);
 }
 
 enum nouveau_horizon_status
@@ -1163,6 +1435,8 @@ nouveau_horizon_memory_map_gpu_small(struct nouveau_horizon_memory *memory,
 
    struct nouveau_horizon_device *device = memory->device;
    struct nouveau_horizon_memory_identity *identity = memory->identity;
+   if (identity->chunk_count > 0)
+      return NOUVEAU_HORIZON_ERROR_NOT_SUPPORTED;
 
    enum nouveau_horizon_status status =
       nouveau_horizon_memory_acquire_mapping(memory, identity->backing_kind);
@@ -1223,7 +1497,9 @@ NvMap *
 nouveau_horizon_memory_get_native_map(
    struct nouveau_horizon_memory *memory)
 {
-   return memory != NULL ? &memory->identity->map : NULL;
+   if (memory == NULL || memory->identity->chunk_count > 0)
+      return NULL;
+   return &memory->identity->map;
 }
 
 bool

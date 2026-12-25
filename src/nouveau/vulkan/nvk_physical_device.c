@@ -1733,6 +1733,18 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       assert(pdev->mem_heap_count == 1);
       pdev->mem_heaps[sysmem_heap_idx].flags |= VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
+      if (nvkmd->kmd_info.has_gpu_only_memory) {
+         /* Expose a pure DEVICE_LOCAL (non-HOST_VISIBLE) memory type first
+          * (strict subset ordering per Vulkan spec) so GPU-only textures and
+          * buffers can use chunked backing without requiring a single
+          * CPU-contiguous allocation.
+          */
+         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            .heapIndex = sysmem_heap_idx,
+         };
+      }
+
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |

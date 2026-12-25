@@ -148,6 +148,11 @@ enum nouveau_horizon_memory_flags {
     * not part of the memory identity.
     */
    NOUVEAU_HORIZON_MEMORY_NO_ZERO = 1u << 4,
+   /* Allocation may be exported as a single NvMap ID (e.g. WSI scanout or
+    * cross-device sharing) and must therefore stay backed by one contiguous
+    * NvMap handle rather than fixed-size chunks.
+    */
+   NOUVEAU_HORIZON_MEMORY_EXPORTABLE = 1u << 5,
 };
 
 struct nouveau_horizon_memory_layout {

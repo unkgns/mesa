@@ -280,14 +280,16 @@ nouveau_horizon_device_create(
       device, NOUVEAU_HORIZON_LOG_INFO,
       "GM20B device ready: page=0x%x bind=0x%x VA=[0x%" PRIx64
       ",0x%" PRIx64 ") total-order=%s timing=%s UMA=%" PRIu64
-      " MiB available=%" PRIu64 " MiB bo-cache=%" PRIu64 " MiB",
+      " MiB available=%" PRIu64 " MiB bo-cache=%" PRIu64 " MiB "
+      "chunk-cache=%" PRIu64 " MiB",
       device->page_size_B, device->bind_align_B,
       device->va_start, device->va_end,
       device->total_order_channels ? "on" : "off",
       device->enable_timing ? "on" : "off",
       total_B >> 20,
       available_B >> 20,
-      device->bo_cache_cap_B >> 20);
+      device->bo_cache_cap_B >> 20,
+      device->chunk_cache_cap_B >> 20);
 
    list_addtail(&device->runtime_link, &device->runtime->devices);
    *device_out = device;
@@ -443,8 +445,10 @@ nouveau_horizon_device_get_debug_stats(
    stats_out->bo_cache_hits = device->bo_cache_hits;
    stats_out->bo_cache_misses = device->bo_cache_misses;
    stats_out->bo_cache_evictions = device->bo_cache_evictions;
-   stats_out->bo_cache_held_B = device->bo_cache_held_B;
-   stats_out->bo_cache_entries = device->bo_cache_entry_count;
+   stats_out->bo_cache_held_B =
+      device->bo_cache_held_B + device->chunk_cache_held_B;
+   stats_out->bo_cache_entries =
+      device->bo_cache_entry_count + device->chunk_cache_count;
    simple_mtx_unlock(&device->bo_cache_mutex);
 
    struct nouveau_horizon_runtime *runtime = device->runtime;

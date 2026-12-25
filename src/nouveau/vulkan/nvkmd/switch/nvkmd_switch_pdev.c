@@ -484,6 +484,11 @@ nvkmd_switch_try_create_pdev(struct vk_object_base *log_obj,
        * VA mapping.
        */
       .has_compression = true,
+      /* Horizon exposes a non-HOST_VISIBLE DEVICE_LOCAL type so large GPU-only
+       * slabs can be backed by fixed-size chunks instead of one contiguous CPU
+       * allocation.
+       */
+      .has_gpu_only_memory = true,
    };
 
    pdev->base.bind_align_B = NVKMD_SWITCH_BIND_ALIGN_B;

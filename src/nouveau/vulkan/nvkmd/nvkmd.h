@@ -134,6 +134,7 @@ struct nvkmd_info {
    bool has_map_fixed;
    bool has_overmap;
    bool has_compression;
+   bool has_gpu_only_memory;
 };
 
 struct nvkmd_pdev_ops {

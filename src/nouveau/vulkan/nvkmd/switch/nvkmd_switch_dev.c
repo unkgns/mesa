@@ -774,11 +774,16 @@ nvkmd_switch_dev_alloc_va(struct nvkmd_dev *_dev,
 static uint32_t
 nvkmd_switch_memory_flags(enum nvkmd_mem_flags flags)
 {
-   uint32_t horizon_flags = NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE;
-   if (!(flags & NVKMD_MEM_COHERENT))
-      horizon_flags |= NOUVEAU_HORIZON_MEMORY_CPU_CACHED;
+   uint32_t horizon_flags = 0;
+   if (flags & NVKMD_MEM_CAN_MAP) {
+      horizon_flags |= NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE;
+      if (!(flags & NVKMD_MEM_COHERENT))
+         horizon_flags |= NOUVEAU_HORIZON_MEMORY_CPU_CACHED;
+   }
    if (!(flags & NVKMD_MEM_GPU_UNCACHED))
       horizon_flags |= NOUVEAU_HORIZON_MEMORY_GPU_CACHED;
+   if (flags & NVKMD_MEM_SHARED)
+      horizon_flags |= NOUVEAU_HORIZON_MEMORY_EXPORTABLE;
    return horizon_flags;
 }
 
@@ -841,13 +846,17 @@ nvkmd_switch_dev_alloc_mem_impl(struct nvkmd_switch_dev *dev,
                                          "allocate memory");
    }
 
-   status = nouveau_horizon_memory_map(mem->memory, &mem->cpu_addr);
-   if (status != NOUVEAU_HORIZON_SUCCESS) {
-      nouveau_horizon_memory_put(mem->memory);
-      FREE(mem);
-      return nvkmd_switch_status_result(log_obj, status,
-                                         VK_ERROR_MEMORY_MAP_FAILED,
-                                         "map allocated memory");
+   if (flags & NVKMD_MEM_CAN_MAP) {
+      status = nouveau_horizon_memory_map(mem->memory, &mem->cpu_addr);
+      if (status != NOUVEAU_HORIZON_SUCCESS) {
+         nouveau_horizon_memory_put(mem->memory);
+         FREE(mem);
+         return nvkmd_switch_status_result(log_obj, status,
+                                            VK_ERROR_MEMORY_MAP_FAILED,
+                                            "map allocated memory");
+      }
+   } else {
+      mem->cpu_addr = NULL;
    }
 
    size_B = nouveau_horizon_memory_get_size(mem->memory);
@@ -963,13 +972,17 @@ nvkmd_switch_dev_import_nvmap(struct nvkmd_dev *_dev,
       return vk_error(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
 
-   status = nouveau_horizon_memory_map(mem->memory, &mem->cpu_addr);
-   if (status != NOUVEAU_HORIZON_SUCCESS) {
-      nouveau_horizon_memory_put(mem->memory);
-      FREE(mem);
-      return nvkmd_switch_status_result(log_obj, status,
-                                         VK_ERROR_MEMORY_MAP_FAILED,
-                                         "map imported NvMap memory");
+   if (flags & NVKMD_MEM_CAN_MAP) {
+      status = nouveau_horizon_memory_map(mem->memory, &mem->cpu_addr);
+      if (status != NOUVEAU_HORIZON_SUCCESS) {
+         nouveau_horizon_memory_put(mem->memory);
+         FREE(mem);
+         return nvkmd_switch_status_result(log_obj, status,
+                                            VK_ERROR_MEMORY_MAP_FAILED,
+                                            "map imported NvMap memory");
+      }
+   } else {
+      mem->cpu_addr = NULL;
    }
 
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_switch_mem_ops,

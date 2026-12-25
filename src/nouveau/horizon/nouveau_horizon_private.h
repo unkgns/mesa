@@ -47,6 +47,18 @@
 #define NOUVEAU_HORIZON_BO_CACHE_DEFAULT_MB 128
 #define NOUVEAU_HORIZON_BO_CACHE_MAX_ENTRIES 256u
 
+/* Fixed backing chunk size for non-CPU-visible, non-exportable GPU-only
+ * allocations. 2 MiB is an exact multiple of Tegra X1's 64/128 KiB GMMU big
+ * pages and packs 15 chunks (30 MiB) per 32 MiB mimalloc bchunk.
+ */
+#define NOUVEAU_HORIZON_CHUNK_SIZE_B (2ull << 20)
+
+struct nouveau_horizon_chunk {
+   struct list_head link;
+   NvMap map;
+   void *cpu_addr;
+};
+
 struct nouveau_horizon_runtime {
    uint32_t refcnt;
    bool initialized;
@@ -78,6 +90,7 @@ struct nouveau_horizon_memory_identity {
    uint32_t nvmap_id;
    void *cpu_addr;
    uint64_t size_B;
+   uint64_t backed_size_B;
    uint32_t align_B;
    uint32_t flags;
    uint8_t backing_kind;
@@ -86,6 +99,12 @@ struct nouveau_horizon_memory_identity {
    bool cpu_cacheable;
    bool imported;
    bool registered;
+
+   /* Non-NULL when this GPU-only identity is backed by fixed-size 2 MiB
+    * NvMap chunks instead of a single contiguous NvMap.
+    */
+   uint32_t chunk_count;
+   struct nouveau_horizon_chunk **chunks;
 
    struct nouveau_horizon_device *accounting_device;
    uint32_t mapping_count;
@@ -123,6 +142,10 @@ struct nouveau_horizon_device {
    uint64_t bo_cache_cap_B;
    uint64_t bo_cache_held_B;
    uint32_t bo_cache_entry_count;
+   struct list_head chunk_cache;
+   uint64_t chunk_cache_cap_B;
+   uint64_t chunk_cache_held_B;
+   uint32_t chunk_cache_count;
    uint64_t bo_cache_hits;
    uint64_t bo_cache_misses;
    uint64_t bo_cache_evictions;
@@ -152,6 +175,11 @@ struct nouveau_horizon_va_mapping {
    struct list_head link;
    uint64_t addr;
    uint64_t range_B;
+   /* Logical VA bind range that created this mapping (shared across every
+    * chunk sub-mapping of a single nouveau_horizon_va_bind call).
+    */
+   uint64_t bind_addr;
+   uint64_t bind_range_B;
    struct nouveau_horizon_memory *memory;
    uint8_t pte_kind;
 };
@@ -335,9 +363,17 @@ enum nouveau_horizon_status
 nouveau_horizon_memory_acquire_mapping(
    struct nouveau_horizon_memory *memory, uint8_t pte_kind);
 
+enum nouveau_horizon_status
+nouveau_horizon_memory_acquire_mapping_n(
+   struct nouveau_horizon_memory *memory, uint8_t pte_kind, uint32_t count);
+
 void
 nouveau_horizon_memory_release_mapping(
    struct nouveau_horizon_memory *memory, uint8_t pte_kind);
+
+void
+nouveau_horizon_memory_release_mapping_n(
+   struct nouveau_horizon_memory *memory, uint8_t pte_kind, uint32_t count);
 
 void
 nouveau_horizon_device_mark_lost(struct nouveau_horizon_device *device);

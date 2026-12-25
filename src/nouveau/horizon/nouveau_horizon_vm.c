@@ -343,19 +343,42 @@ nouveau_horizon_va_bind(struct nouveau_horizon_va *va,
 
    nouveau_horizon_va_record_bind_call(device);
 
+   struct nouveau_horizon_memory_identity *identity = memory->identity;
+   const bool chunked = identity->chunk_count > 0;
+   const uint32_t first_chunk =
+      chunked ? (uint32_t)(memory_offset_B / NOUVEAU_HORIZON_CHUNK_SIZE_B) : 0;
+   const uint32_t last_chunk =
+      chunked ?
+         (uint32_t)((memory_offset_B + range_B - 1) /
+                    NOUVEAU_HORIZON_CHUNK_SIZE_B) :
+         0;
+   const uint32_t span_count = chunked ? (last_chunk - first_chunk + 1) : 1;
+
    const uint64_t target_addr = va->addr + va_offset_B;
-   struct nouveau_horizon_va_mapping *mapping =
-      CALLOC_STRUCT(nouveau_horizon_va_mapping);
-   if (mapping == NULL) {
+   struct nouveau_horizon_va_mapping **mappings =
+      CALLOC(span_count, sizeof(*mappings));
+   if (mappings == NULL) {
       nouveau_horizon_va_record_bind_failure(device);
       return NOUVEAU_HORIZON_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   for (uint32_t s = 0; s < span_count; s++) {
+      mappings[s] = CALLOC_STRUCT(nouveau_horizon_va_mapping);
+      if (mappings[s] == NULL) {
+         for (uint32_t j = 0; j < s; j++)
+            FREE(mappings[j]);
+         FREE(mappings);
+         nouveau_horizon_va_record_bind_failure(device);
+         return NOUVEAU_HORIZON_ERROR_OUT_OF_HOST_MEMORY;
+      }
    }
 
    simple_mtx_lock(&va->mutex);
    if (nouveau_horizon_va_overlaps(va, target_addr, range_B)) {
       simple_mtx_unlock(&va->mutex);
       nouveau_horizon_va_record_bind_failure(device);
-      FREE(mapping);
+      for (uint32_t s = 0; s < span_count; s++)
+         FREE(mappings[s]);
+      FREE(mappings);
       return NOUVEAU_HORIZON_ERROR_BUSY;
    }
 
@@ -363,80 +386,165 @@ nouveau_horizon_va_bind(struct nouveau_horizon_va *va,
       (NvKind)va->pte_kind :
       (NvKind)nouveau_horizon_memory_get_backing_kind(memory);
    enum nouveau_horizon_status mapping_status =
-      nouveau_horizon_memory_acquire_mapping(memory, (uint8_t)kind);
+      nouveau_horizon_memory_acquire_mapping_n(memory, (uint8_t)kind,
+                                               span_count);
    if (mapping_status != NOUVEAU_HORIZON_SUCCESS) {
       simple_mtx_unlock(&va->mutex);
       nouveau_horizon_va_record_bind_failure(device);
-      FREE(mapping);
+      for (uint32_t s = 0; s < span_count; s++)
+         FREE(mappings[s]);
+      FREE(mappings);
       return mapping_status;
    }
 
-   const bool partial = memory_offset_B != 0 || range_B != memory_size_B;
-   uint64_t mapped_addr = target_addr;
+   const bool gpu_cacheable = nouveau_horizon_memory_is_gpu_cacheable(memory);
+   const uint32_t partial_flags = NvMapBufferFlags_FixedOffset |
+      (gpu_cacheable ? NvMapBufferFlags_IsCacheable : 0);
 
    simple_mtx_lock(&device->va_mutex);
-   Result rc;
-   if (partial) {
-      const uint32_t flags = NvMapBufferFlags_FixedOffset |
-         (nouveau_horizon_memory_is_gpu_cacheable(memory) ?
-             NvMapBufferFlags_IsCacheable : 0);
-      rc = nvioctlNvhostAsGpu_MapBufferEx(
-         device->addr_space.fd, flags, kind,
-         nouveau_horizon_memory_get_nvmap_handle(memory),
-         device->page_size_B, memory_offset_B, range_B,
-         target_addr, &mapped_addr);
-   } else {
-      rc = nvAddressSpaceMapFixed(
-         &device->addr_space,
-         nouveau_horizon_memory_get_nvmap_handle(memory),
-         nouveau_horizon_memory_is_gpu_cacheable(memory),
-         kind, target_addr);
-   }
+   Result rc = 0;
+   uint32_t mapped_count = 0;
+   for (uint32_t s = 0; s < span_count; s++) {
+      uint32_t nvmap_handle;
+      uint64_t seg_offset_B;
+      uint64_t seg_range_B;
+      uint64_t seg_target_addr;
+      bool partial;
 
-   if (R_SUCCEEDED(rc) && mapped_addr != target_addr) {
-      const Result cleanup_rc =
-         nvAddressSpaceUnmap(&device->addr_space, mapped_addr);
-      if (R_FAILED(cleanup_rc)) {
-         /* Failed unmapping leaves a live GPU mapping. Retain its backing
-          * and PTE-kind reservation to prevent aliasing recycled storage.
-          */
-         mapping->addr = mapped_addr;
-         mapping->range_B = range_B;
-         mapping->memory = nouveau_horizon_memory_ref(memory);
-         mapping->pte_kind = (uint8_t)kind;
-         list_addtail(&mapping->link, &va->mappings);
-         nouveau_horizon_va_record_mapping_added(device);
-         nouveau_horizon_va_record_bind_failure(device);
-         va->quarantined = true;
-         nouveau_horizon_device_mark_lost(device);
-         simple_mtx_unlock(&device->va_mutex);
-         simple_mtx_unlock(&va->mutex);
-         nouveau_horizon_log(
-            device, NOUVEAU_HORIZON_LOG_ERROR,
-            "unexpected VA mapping 0x%" PRIx64
-            " cleanup failed: 0x%x; quarantining backing and address space",
-            mapped_addr, R_VALUE(cleanup_rc));
-         return NOUVEAU_HORIZON_ERROR_DEVICE_LOST;
+      if (chunked) {
+         const uint32_t chunk_idx = first_chunk + s;
+         const uint64_t chunk_base_B =
+            (uint64_t)chunk_idx * NOUVEAU_HORIZON_CHUNK_SIZE_B;
+         const uint64_t seg_start_B = MAX2(memory_offset_B, chunk_base_B);
+         const uint64_t seg_end_B =
+            MIN2(memory_offset_B + range_B,
+                 chunk_base_B + NOUVEAU_HORIZON_CHUNK_SIZE_B);
+         seg_offset_B = seg_start_B - chunk_base_B;
+         seg_range_B = seg_end_B - seg_start_B;
+         seg_target_addr = target_addr + (seg_start_B - memory_offset_B);
+         nvmap_handle = nvMapGetHandle(&identity->chunks[chunk_idx]->map);
+         partial = seg_offset_B != 0 ||
+                   seg_range_B != NOUVEAU_HORIZON_CHUNK_SIZE_B;
+      } else {
+         seg_offset_B = memory_offset_B;
+         seg_range_B = range_B;
+         seg_target_addr = target_addr;
+         nvmap_handle = nvMapGetHandle(&identity->map);
+         partial = memory_offset_B != 0 || range_B != memory_size_B;
       }
-      rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+      uint64_t mapped_addr = seg_target_addr;
+      if (partial) {
+         rc = nvioctlNvhostAsGpu_MapBufferEx(
+            device->addr_space.fd, partial_flags, kind,
+            nvmap_handle, device->page_size_B, seg_offset_B, seg_range_B,
+            seg_target_addr, &mapped_addr);
+      } else {
+         rc = nvAddressSpaceMapFixed(
+            &device->addr_space, nvmap_handle, gpu_cacheable,
+            kind, seg_target_addr);
+      }
+
+      if (R_SUCCEEDED(rc) && mapped_addr != seg_target_addr) {
+         const Result cleanup_rc =
+            nvAddressSpaceUnmap(&device->addr_space, mapped_addr);
+         if (R_FAILED(cleanup_rc)) {
+            /* Failed unmapping leaves a live GPU mapping. Retain its backing
+             * and PTE-kind reservation (and any earlier spans from this bind)
+             * to prevent aliasing recycled storage.
+             */
+            mappings[s]->addr = mapped_addr;
+            mappings[s]->range_B = seg_range_B;
+            mappings[s]->bind_addr = target_addr;
+            mappings[s]->bind_range_B = range_B;
+            mappings[s]->memory = nouveau_horizon_memory_ref(memory);
+            mappings[s]->pte_kind = (uint8_t)kind;
+            list_addtail(&mappings[s]->link, &va->mappings);
+            nouveau_horizon_va_record_mapping_added(device);
+            for (uint32_t j = 0; j < mapped_count; j++) {
+               list_addtail(&mappings[j]->link, &va->mappings);
+               nouveau_horizon_va_record_mapping_added(device);
+            }
+            const uint32_t unused = span_count - mapped_count - 1;
+            if (unused > 0)
+               nouveau_horizon_memory_release_mapping_n(memory, (uint8_t)kind,
+                                                        unused);
+            for (uint32_t j = s + 1; j < span_count; j++)
+               FREE(mappings[j]);
+            FREE(mappings);
+            nouveau_horizon_va_record_bind_failure(device);
+            va->quarantined = true;
+            nouveau_horizon_device_mark_lost(device);
+            simple_mtx_unlock(&device->va_mutex);
+            simple_mtx_unlock(&va->mutex);
+            nouveau_horizon_log(
+               device, NOUVEAU_HORIZON_LOG_ERROR,
+               "unexpected VA mapping 0x%" PRIx64
+               " cleanup failed: 0x%x; quarantining backing and address space",
+               mapped_addr, R_VALUE(cleanup_rc));
+            return NOUVEAU_HORIZON_ERROR_DEVICE_LOST;
+         }
+         rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+      }
+
+      if (R_FAILED(rc))
+         break;
+
+      mappings[s]->addr = seg_target_addr;
+      mappings[s]->range_B = seg_range_B;
+      mappings[s]->bind_addr = target_addr;
+      mappings[s]->bind_range_B = range_B;
+      mappings[s]->memory = nouveau_horizon_memory_ref(memory);
+      mappings[s]->pte_kind = (uint8_t)kind;
+      mapped_count++;
    }
-   simple_mtx_unlock(&device->va_mutex);
 
    if (R_FAILED(rc)) {
+      uint32_t quarantined_count = 0;
+      for (uint32_t j = 0; j < mapped_count; j++) {
+         const Result unmap_rc =
+            nvAddressSpaceUnmap(&device->addr_space, mappings[j]->addr);
+         if (R_FAILED(unmap_rc)) {
+            list_addtail(&mappings[j]->link, &va->mappings);
+            nouveau_horizon_va_record_mapping_added(device);
+            quarantined_count++;
+         } else {
+            nouveau_horizon_memory_put(mappings[j]->memory);
+            FREE(mappings[j]);
+            mappings[j] = NULL;
+         }
+      }
+      for (uint32_t j = mapped_count; j < span_count; j++) {
+         FREE(mappings[j]);
+         mappings[j] = NULL;
+      }
+      FREE(mappings);
+
+      const uint32_t release_count = span_count - quarantined_count;
+      if (quarantined_count > 0) {
+         va->quarantined = true;
+         nouveau_horizon_device_mark_lost(device);
+      }
+      simple_mtx_unlock(&device->va_mutex);
+
       const uint64_t failures =
          nouveau_horizon_va_record_bind_failure(device);
-      nouveau_horizon_memory_release_mapping(memory, (uint8_t)kind);
+      if (release_count > 0)
+         nouveau_horizon_memory_release_mapping_n(memory, (uint8_t)kind,
+                                                  release_count);
       simple_mtx_unlock(&va->mutex);
+
       if (nouveau_horizon_va_log_failure(failures)) {
          struct nouveau_horizon_device_debug_stats stats = {0};
          nouveau_horizon_device_get_debug_stats(device, &stats);
          nouveau_horizon_log(
             device, NOUVEAU_HORIZON_LOG_ERROR,
             "VA bind addr=0x%" PRIx64 ", range=0x%" PRIx64
-            ", mem-offset=0x%" PRIx64 ", kind=%u failed: 0x%x "
+            ", mem-offset=0x%" PRIx64 ", kind=%u (spans=%u/%u) failed: 0x%x "
             "(failure=%llu mem=%llu/%llu wrappers=%llu/%llu "
             "VA=%llu/%llu mappings=%llu/%llu)",
             target_addr, range_B, memory_offset_B, (unsigned)kind,
+            mapped_count, span_count,
             R_VALUE(rc), (unsigned long long)failures,
             (unsigned long long)stats.native_memories_live,
             (unsigned long long)stats.native_memories_peak,
@@ -447,18 +555,19 @@ nouveau_horizon_va_bind(struct nouveau_horizon_va *va,
             (unsigned long long)stats.mappings_live,
             (unsigned long long)stats.mappings_peak);
       }
-      FREE(mapping);
-      return nouveau_horizon_status_from_result(
-         rc, NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY);
+      return quarantined_count > 0 ?
+         NOUVEAU_HORIZON_ERROR_DEVICE_LOST :
+         nouveau_horizon_status_from_result(
+            rc, NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
-   mapping->addr = target_addr;
-   mapping->range_B = range_B;
-   mapping->memory = nouveau_horizon_memory_ref(memory);
-   mapping->pte_kind = (uint8_t)kind;
-   list_addtail(&mapping->link, &va->mappings);
-   nouveau_horizon_va_record_mapping_added(device);
+   for (uint32_t s = 0; s < span_count; s++) {
+      list_addtail(&mappings[s]->link, &va->mappings);
+      nouveau_horizon_va_record_mapping_added(device);
+   }
+   simple_mtx_unlock(&device->va_mutex);
    simple_mtx_unlock(&va->mutex);
+   FREE(mappings);
    return NOUVEAU_HORIZON_SUCCESS;
 }
 
@@ -473,33 +582,47 @@ nouveau_horizon_va_unbind(struct nouveau_horizon_va *va,
 
    struct nouveau_horizon_device *device = va->device;
    const uint64_t addr = va->addr + va_offset_B;
-   simple_mtx_lock(&va->mutex);
+   struct list_head removed;
+   list_inithead(&removed);
+   Result unmap_error = 0;
 
+   simple_mtx_lock(&va->mutex);
    list_for_each_entry_safe(struct nouveau_horizon_va_mapping, mapping,
                             &va->mappings, link) {
-      if (mapping->addr != addr || mapping->range_B != range_B)
+      if (mapping->bind_addr != addr || mapping->bind_range_B != range_B)
          continue;
 
       simple_mtx_lock(&device->va_mutex);
-      const Result rc = nvAddressSpaceUnmap(&device->addr_space, addr);
+      const Result rc =
+         nvAddressSpaceUnmap(&device->addr_space, mapping->addr);
       simple_mtx_unlock(&device->va_mutex);
       if (R_FAILED(rc)) {
-         simple_mtx_unlock(&va->mutex);
-         return nouveau_horizon_status_from_result(
-            rc, NOUVEAU_HORIZON_ERROR_SYSTEM);
+         unmap_error = rc;
+         break;
       }
 
       list_del(&mapping->link);
       nouveau_horizon_va_record_mapping_removed(device);
+      list_addtail(&mapping->link, &removed);
+   }
+   simple_mtx_unlock(&va->mutex);
+
+   const bool matched = !list_is_empty(&removed);
+   list_for_each_entry_safe(struct nouveau_horizon_va_mapping, mapping,
+                            &removed, link) {
       struct nouveau_horizon_memory *memory = mapping->memory;
       const uint8_t pte_kind = mapping->pte_kind;
+      list_del(&mapping->link);
       FREE(mapping);
-      simple_mtx_unlock(&va->mutex);
       nouveau_horizon_memory_release_mapping(memory, pte_kind);
       nouveau_horizon_memory_put(memory);
-      return NOUVEAU_HORIZON_SUCCESS;
    }
 
-   simple_mtx_unlock(&va->mutex);
-   return NOUVEAU_HORIZON_ERROR_INVALID_ARGUMENT;
+   if (R_FAILED(unmap_error)) {
+      return nouveau_horizon_status_from_result(
+         unmap_error, NOUVEAU_HORIZON_ERROR_SYSTEM);
+   }
+
+   return matched ? NOUVEAU_HORIZON_SUCCESS :
+                    NOUVEAU_HORIZON_ERROR_INVALID_ARGUMENT;
 }

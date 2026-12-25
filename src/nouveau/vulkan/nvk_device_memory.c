@@ -195,6 +195,13 @@ nvk_allocate_memory(VkDevice device,
       VK_FROM_HANDLE(nvk_image, image, dedicated_info->image);
 
 #ifdef __SWITCH__
+      /* Switch WSI scanout images are exported to NWindow via a single
+       * NvMap ID (nvk_switch_get_scanout_layout), so they must remain single
+       * contiguous exportable allocations.
+       */
+      if (image->vk.wsi_legacy_scanout)
+         switch_shared = true;
+
       /* The stencil-copy plane needs a different PTE kind from the depth plane. */
       mem->dedicated_image = image->stencil_copy_temp.nil.size_B ? NULL : image;
 
@@ -208,7 +215,7 @@ nvk_allocate_memory(VkDevice device,
           image->planes[0].nil.pte_kind != 0) {
          alignment = MAX2(alignment, image->planes[0].nil.align_B);
          tile_mode = image->planes[0].nil.tile_mode;
-         if (image->can_compress && not_shared) {
+         if (image->can_compress && not_shared && !switch_shared) {
             pte_kind = image->planes[0].nil.compressed_pte_kind;
          } else {
             pte_kind = image->planes[0].nil.pte_kind;
