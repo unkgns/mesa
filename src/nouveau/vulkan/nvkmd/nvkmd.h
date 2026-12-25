@@ -60,6 +60,13 @@ enum nvkmd_mem_flags {
     * CPU/GPU snooping may also require this for coherent host memory.
     */
    NVKMD_MEM_GPU_UNCACHED = 1 << 6,
+
+   /** The caller fully overwrites the contents before any read, so the
+    * backend may skip any create-time zero-initialization.  Used on Switch
+    * for dedicated transfer/staging allocations, where the zero-fill is a
+    * full-size uncached memset.
+    */
+   NVKMD_MEM_NO_ZERO    = 1 << 7,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \

@@ -809,6 +809,14 @@ nvkmd_switch_dev_alloc_mem_impl(struct nvkmd_switch_dev *dev,
    uint32_t horizon_flags = nvkmd_switch_memory_flags(flags) |
                             NOUVEAU_HORIZON_MEMORY_ZERO;
 
+   /* SDL_GPU dedicated transfer/staging allocations arrive with
+    * NVKMD_MEM_NO_ZERO (see nvk_allocate_memory): the payload memcpy fully
+    * overwrites them before the GPU copy reads them, so skip the mandated
+    * zero-fill - a full-size uncached memset per allocation otherwise.
+    * Everything else (images, descriptor tables, uniforms) keeps zeroing. */
+   if (flags & NVKMD_MEM_NO_ZERO)
+      horizon_flags |= NOUVEAU_HORIZON_MEMORY_NO_ZERO;
+
    const struct nouveau_horizon_memory_create_info create_info = {
       .size_B = size_B,
       .align_B = align_B,

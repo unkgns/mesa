@@ -143,6 +143,11 @@ enum nouveau_horizon_memory_flags {
    NOUVEAU_HORIZON_MEMORY_CPU_CACHED = 1u << 1,
    NOUVEAU_HORIZON_MEMORY_GPU_CACHED = 1u << 2,
    NOUVEAU_HORIZON_MEMORY_ZERO = 1u << 3,
+   /* Skip the create-time zero-fill: the caller fully overwrites the
+    * contents before any read (transfer/staging class).  Create-time only;
+    * not part of the memory identity.
+    */
+   NOUVEAU_HORIZON_MEMORY_NO_ZERO = 1u << 4,
 };
 
 struct nouveau_horizon_memory_layout {

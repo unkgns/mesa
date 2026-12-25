@@ -6,6 +6,9 @@
 
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
+#ifdef __SWITCH__
+#include "nvk_buffer.h"
+#endif
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
@@ -249,6 +252,19 @@ nvk_allocate_memory(VkDevice device,
       nvk_memory_type_flags(type, handle_types, pinned_to_vram);
    if (switch_shared)
       flags |= NVKMD_MEM_SHARED;
+
+#ifdef __SWITCH__
+   /* Dedicated transfer-only buffers (SDL_GPU staging) are fully written
+    * before any read; skip the Horizon zero-fill for them.  Images and
+    * partially-written buffers keep the zero-fill. */
+   if (dedicated_info != NULL && dedicated_info->buffer != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(nvk_buffer, buffer, dedicated_info->buffer);
+      const VkBufferUsageFlags2 transfer_only =
+         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      if ((buffer->vk.usage & ~transfer_only) == 0)
+         flags |= NVKMD_MEM_NO_ZERO;
+   }
+#endif
 
    const uint64_t aligned_size =
       align64(pAllocateInfo->allocationSize, alignment);

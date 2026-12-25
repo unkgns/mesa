@@ -93,7 +93,8 @@ nouveau_horizon_memory_flags_valid(uint32_t flags)
       NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE |
       NOUVEAU_HORIZON_MEMORY_CPU_CACHED |
       NOUVEAU_HORIZON_MEMORY_GPU_CACHED |
-      NOUVEAU_HORIZON_MEMORY_ZERO;
+      NOUVEAU_HORIZON_MEMORY_ZERO |
+      NOUVEAU_HORIZON_MEMORY_NO_ZERO;
    return (flags & ~valid) == 0 &&
           (!(flags & NOUVEAU_HORIZON_MEMORY_CPU_CACHED) ||
            (flags & NOUVEAU_HORIZON_MEMORY_CPU_VISIBLE));
@@ -660,8 +661,10 @@ nouveau_horizon_memory_create(
    }
 
    /* Zero new and recycled backing, even without ZERO, before possible
-    * export. Clean cached mappings so the GPU sees the zeros; uncached
-    * stores need no clean.
+    * export, unless the caller explicitly marked it NO_ZERO (private
+    * transfer/staging that overwrites every byte before GPU read).
+    * Clean cached mappings so the GPU sees the zeros; uncached stores need
+    * no clean.
     */
    if (is_host_import) {
       /* Imported memory keeps its contents; clean so the GPU's first read
@@ -669,7 +672,7 @@ nouveau_horizon_memory_create(
        */
       if (cpu_cacheable)
          armDCacheClean(identity->cpu_addr, (size_t)size_B);
-   } else {
+   } else if (!(create_info->flags & NOUVEAU_HORIZON_MEMORY_NO_ZERO)) {
       memset(identity->cpu_addr, 0, (size_t)size_B);
       if (cpu_cacheable)
          armDCacheClean(identity->cpu_addr, (size_t)size_B);
